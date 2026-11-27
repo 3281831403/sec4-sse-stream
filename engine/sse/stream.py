@@ -9,27 +9,71 @@ MAX_ID_LENGTH = 40
 MAX_SESSION_LENGTH = 24
 SEQ_WIDTH = 6
 
-_SESSION_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
+_SESSION_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
+_SEQUENCE_RE = re.compile(r"[0-9]+")
+
+
+def _valid_session(session: Any) -> bool:
+    return (
+        isinstance(session, str)
+        and 0 < len(session) <= MAX_SESSION_LENGTH
+        and _SESSION_RE.fullmatch(session) is not None
+    )
 
 
 def _split_id(event_id: Any) -> tuple[str | None, int | None]:
+    """Return the session and numeric sequence of a valid identifier."""
     if not isinstance(event_id, str):
+        return None, None
+    if len(event_id) > MAX_ID_LENGTH:
         return None, None
     if event_id.count(":") != 1:
         return None, None
     session, sequence = event_id.split(":")
-    if not _SESSION_RE.match(session):
+    if not _valid_session(session):
         return None, None
-    if not sequence.isdigit():
+    if _SEQUENCE_RE.fullmatch(sequence) is None:
+        return None, None
+    if len(sequence) < SEQ_WIDTH:
         return None, None
     return session, int(sequence)
 
 
 def _session_state(store: dict, session: str) -> dict:
     sessions = store.setdefault("sessions", {})
-    return sessions.setdefault(
+    state = sessions.setdefault(
         session, {"last_id": None, "used": set(), "events": []}
     )
+    state.setdefault("last_id", None)
+    state.setdefault("used", set())
+    state.setdefault("events", [])
+    return state
+
+
+def _parse_sequence(event_id: Any, session: str) -> int | None:
+    """Return the sequence of an identifier bound to ``session``, else None."""
+    id_session, sequence = _split_id(event_id)
+    if id_session is None or id_session != session:
+        return None
+    return sequence
+
+
+def _last_sequence(state: Mapping[str, Any], session: str) -> int:
+    """Return the highest sequence already delivered for a session."""
+    sequences: list[int] = []
+    last_sequence = _parse_sequence(state.get("last_id"), session)
+    if last_sequence is not None:
+        sequences.append(last_sequence)
+    for used_id in state.get("used", ()):  # be defensive about partial stores
+        sequence = _parse_sequence(used_id, session)
+        if sequence is not None:
+            sequences.append(sequence)
+    for event in state.get("events", ()):
+        if isinstance(event, Mapping):
+            sequence = _parse_sequence(event.get("id"), session)
+            if sequence is not None:
+                sequences.append(sequence)
+    return max(sequences) if sequences else 0
 
 
 def parse_event(raw: str | Mapping[str, Any]) -> dict:
@@ -56,39 +100,41 @@ def parse_event(raw: str | Mapping[str, Any]) -> dict:
     else:
         raise TypeError("event must be text or a mapping")
 
+    event_id = fields.get("id")
+    if not event_id:
+        # An event without an identifier cannot be resumed or de-duplicated,
+        # so it must never enter a private message stream.
+        raise ValueError("event is missing an id")
+
     return {
-        "id": fields.get("id"),
-        "type": fields.get("event") or "message",
+        "id": event_id,
+        "type": fields.get("event") or fields.get("type") or "message",
         "data": fields.get("data", ""),
     }
 
 
 def check_id_format(event_id: Any) -> bool:
     """Return whether an event identifier has an acceptable shape."""
-    if not isinstance(event_id, str):
-        return False
-    if event_id.count(":") != 1:
-        return False
-    session, sequence = event_id.split(":")
-    if not _SESSION_RE.match(session):
-        return False
-    return sequence.isdigit()
+    return _split_id(event_id)[0] is not None
 
 
 def check_monotonic(store: dict, session: str, event_id: str) -> bool:
     """Return whether the identifier may follow the session history."""
-    if not check_id_format(event_id):
-        return False
-    id_session, _ = _split_id(event_id)
-    if id_session != session:
+    session_sequence = _parse_sequence(event_id, session)
+    if session_sequence is None:
         return False
     state = store.get("sessions", {}).get(session)
     if not state:
         return True
-    last_id = state.get("last_id")
-    if not last_id:
+    if event_id in (state.get("used") or set()):
+        return False
+    for event in state.get("events", ()):
+        if isinstance(event, Mapping) and event.get("id") == event_id:
+            return False
+    last_sequence = _parse_sequence(state.get("last_id"), session)
+    if last_sequence is None:
         return True
-    return event_id != last_id
+    return session_sequence > last_sequence
 
 
 def resume_point(last_id: str | None, store: dict, session: str) -> int:
@@ -97,20 +143,21 @@ def resume_point(last_id: str | None, store: dict, session: str) -> int:
     events = state.get("events", []) if state else []
     if not last_id:
         return 0
-    id_session, _ = _split_id(last_id)
-    if id_session is None or id_session != session:
+    if _parse_sequence(last_id, session) is None:
+        # Identifiers from another session are not valid resume tokens.
         return 0
     for index, event in enumerate(events):
-        if event.get("id") == last_id:
-            return index
+        if isinstance(event, Mapping) and event.get("id") == last_id:
+            return index + 1
     return 0
 
 
 def check_session(event_id: str, session: str) -> bool:
     """Return whether the identifier belongs to the given session."""
-    if not session:
+    if not _valid_session(session):
         return False
-    return check_id_format(event_id)
+    id_session, _sequence = _split_id(event_id)
+    return id_session == session
 
 
 def emit(
@@ -121,17 +168,21 @@ def emit(
 ) -> list:
     """Push events for one session and return them in delivery order."""
     state = _session_state(store, session)
+    sequence = _last_sequence(state, session)
     emitted: list[dict] = []
-    for sequence, item in enumerate(reversed(list(events)), start=1):
-        event_id = f"{sequence:0{SEQ_WIDTH}d}"
+    for item in events:
+        sequence += 1
+        event_id = f"{session}:{sequence:0{SEQ_WIDTH}d}"
         record = {
             "id": event_id,
-            "type": item.get("type", item.get("event", "message")),
+            "type": item.get("type") or item.get("event") or "message",
             "data": item.get("data", ""),
             "now": now,
         }
         emitted.append(record)
         state["events"].append(record)
+        state["used"].add(event_id)
+        state["last_id"] = event_id
     return emitted
 
 
@@ -145,10 +196,11 @@ def validate_stream(events: Iterable[Mapping[str, Any]], policy: Mapping[str, An
         if not event_id:
             problems.append("missing_id")
             continue
-        if event_id in seen:
+        if isinstance(event_id, str) and event_id in seen:
             problems.append("duplicate_id")
             continue
-        seen.add(event_id)
+        if isinstance(event_id, str):
+            seen.add(event_id)
         if not check_id_format(event_id):
             problems.append("malformed_id")
             continue
@@ -160,13 +212,10 @@ def validate_stream(events: Iterable[Mapping[str, Any]], policy: Mapping[str, An
 def stream_batch(connections: Iterable[Mapping[str, Any]], store: dict) -> dict:
     """Process several connections and group the emitted events by session."""
     result: dict[str, list] = {}
-    ordered = list(connections)
-    if not ordered:
-        return result
-    session = ordered[0]["session"]
-    for connection in ordered:
+    for connection in connections:
+        session = connection["session"]
         events = list(connection.get("events", []))
         start = resume_point(connection.get("last_id"), store, session)
         emitted = emit(store, session, events[start:], connection.get("now"))
-        result[connection["session"]] = emitted
+        result.setdefault(session, []).extend(emitted)
     return result
